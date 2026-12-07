@@ -55,6 +55,18 @@ const SENSOR_CHANNELS = {
   },
 };
 
+function buildInitialSeries(channelKey) {
+  const cfg = SENSOR_CHANNELS[channelKey] || SENSOR_CHANNELS.vibration;
+  const init = [];
+  for (let i = 30; i >= 0; i--) {
+    init.push({
+      time: i,
+      val: Number((cfg.normalMin + Math.random() * (cfg.normalMax - cfg.normalMin)).toFixed(2))
+    });
+  }
+  return init;
+}
+
 export default function SensorTelemetryChart({
   assetId = 'TURBOFAN-CFM56-08',
   defaultSensor = 'vibration',
@@ -64,19 +76,14 @@ export default function SensorTelemetryChart({
   const [anomalyMode, setAnomalyMode] = useState(false);
 
   // Time series buffer of last 30 data points
-  const [dataPoints, setDataPoints] = useState(() => {
-    const init = [];
-    const cfg = SENSOR_CHANNELS[defaultSensor];
-    for (let i = 30; i >= 0; i--) {
-      init.push({
-        time: i,
-        val: cfg.normalMin + Math.random() * (cfg.normalMax - cfg.normalMin),
-      });
-    }
-    return init;
-  });
+  const [dataPoints, setDataPoints] = useState(() => buildInitialSeries(defaultSensor));
 
   const sensorConfig = SENSOR_CHANNELS[activeChannel];
+
+  // Reset series when switching channels so previous channel units do not linger
+  useEffect(() => {
+    setDataPoints(buildInitialSeries(activeChannel));
+  }, [activeChannel]);
 
   // Live streaming interval
   useEffect(() => {
@@ -394,8 +401,14 @@ export default function SensorTelemetryChart({
 
         <div className="p-4 rounded-xl bg-slate-950/80 border border-slate-800">
           <div className="text-[10px] uppercase font-bold text-slate-500">Bearing RUL Forecast</div>
-          <div className="font-mono font-bold text-base text-emerald-400 mt-1">
-            {isCritical ? '184 Cycles (Urgent)' : '1,420 Cycles (Healthy)'}
+          <div className={`font-mono font-bold text-base mt-1 ${
+            isCritical ? 'text-rose-400' : isWarning ? 'text-amber-400' : 'text-emerald-400'
+          }`}>
+            {isCritical
+              ? `${Math.max(24, Math.round((1 - currentVal / sensorConfig.maxScale) * 400))} Cycles (Urgent)`
+              : isWarning
+                ? `${Math.max(180, Math.round((1 - currentVal / sensorConfig.maxScale) * 1100))} Cycles (Watch)`
+                : `${Math.round(1200 + Math.max(0, 1 - currentVal / sensorConfig.criticalThreshold) * 600).toLocaleString()} Cycles (Healthy)`}
           </div>
           <div className="text-[11px] text-slate-400 mt-1">Remaining Useful Life estimation</div>
         </div>

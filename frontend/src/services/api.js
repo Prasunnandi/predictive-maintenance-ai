@@ -1,6 +1,33 @@
 // Predictive Maintenance API Service
 
-const API_BASE = 'http://localhost:8000';
+const getApiBase = () => {
+  if (typeof import.meta !== 'undefined' && import.meta.env && import.meta.env.VITE_API_BASE_URL) {
+    return import.meta.env.VITE_API_BASE_URL;
+  }
+  return '';
+};
+
+const ASSET_BASELINES = {
+  default: { temp_c: 60.0, temp_scale: 40.0, vib_g: 1.0, vib_scale: 3.0, pres_bar: 15.0, min_safe_pres_bar: 10.0, pres_scale: 15.0, acoustic_db: 45.0, acoustic_scale: 35.0, oil_ppm: 10.0, oil_scale: 50.0 },
+  cnc_spindle: { temp_c: 60.0, temp_scale: 35.0, vib_g: 1.0, vib_scale: 3.5, pres_bar: 15.0, min_safe_pres_bar: 11.0, pres_scale: 12.0, acoustic_db: 45.0, acoustic_scale: 35.0, oil_ppm: 10.0, oil_scale: 40.0 },
+  gas_turbine: { temp_c: 126.0, temp_scale: 32.0, vib_g: 1.5, vib_scale: 3.0, pres_bar: 26.0, min_safe_pres_bar: 18.0, pres_scale: 15.0, acoustic_db: 55.0, acoustic_scale: 35.0, oil_ppm: 14.0, oil_scale: 45.0 },
+  hydraulic_pump: { temp_c: 60.0, temp_scale: 40.0, vib_g: 1.0, vib_scale: 3.0, pres_bar: 16.5, min_safe_pres_bar: 11.0, pres_scale: 15.0, acoustic_db: 45.0, acoustic_scale: 35.0, oil_ppm: 10.0, oil_scale: 50.0 },
+  gas_compressor: { temp_c: 75.0, temp_scale: 42.0, vib_g: 1.2, vib_scale: 3.0, pres_bar: 18.0, min_safe_pres_bar: 12.0, pres_scale: 15.0, acoustic_db: 48.0, acoustic_scale: 35.0, oil_ppm: 12.0, oil_scale: 45.0 },
+  induction_motor: { temp_c: 58.0, temp_scale: 40.0, vib_g: 1.0, vib_scale: 3.0, pres_bar: 13.5, min_safe_pres_bar: 9.0, pres_scale: 15.0, acoustic_db: 42.0, acoustic_scale: 35.0, oil_ppm: 8.0, oil_scale: 50.0 }
+};
+
+export function resolveAssetClass(assetType = '', assetId = '') {
+  const hint = `${assetType || ''} ${assetId || ''}`.toLowerCase();
+  if (hint.includes('turbine') || hint.includes('turbofan')) return 'gas_turbine';
+  if (hint.includes('cnc') || hint.includes('spindle')) return 'cnc_spindle';
+  if (hint.includes('pump') || hint.includes('hydraulic')) return 'hydraulic_pump';
+  if (hint.includes('comp') || hint.includes('compressor')) return 'gas_compressor';
+  if (hint.includes('motor') || hint.includes('drive')) return 'induction_motor';
+  if (assetType && ASSET_BASELINES[assetType.trim().toLowerCase()]) {
+    return assetType.trim().toLowerCase();
+  }
+  return 'default';
+}
 
 export const fallbackAssets = [
   {
@@ -94,15 +121,15 @@ export const fallbackAssets = [
     telemetry_history: [
       { hour: -24, vibration: 3.2, temp: 99.0, rul: 160 },
       { hour: -18, vibration: 3.4, temp: 102.5, rul: 138 },
-      { hour: -12, vibration: 3.65, temp: 104.8, rul: 118 },
-      { hour: -6, vibration: 3.82, temp: 106.9, rul: 98 },
+      { hour: -12, vibration: 3.6, temp: 104.8, rul: 115 },
+      { hour: -6, vibration: 3.8, temp: 106.5, rul: 98 },
       { hour: 0, vibration: 3.95, temp: 108.5, rul: 84 }
     ]
   },
   {
     asset_id: "ASSET-MOTOR-55",
     asset_type: "Heavy Induction Drive Motor 250kW",
-    location: "Conveyor Logistics Tunnel B",
+    location: "Automated Rolling Mill B",
     operational_hours: 3400,
     cycles_completed: 950,
     temperature_c: 58.0,
@@ -125,22 +152,97 @@ export const fallbackAssets = [
   }
 ];
 
+export function computeLocalRulPrediction(sensorData) {
+  const assetClass = resolveAssetClass(sensorData.asset_type, sensorData.asset_id);
+  const base = ASSET_BASELINES[assetClass];
+
+  const vibScore = Math.max(0.0, (sensorData.vibration_rms_g - base.vib_g) / base.vib_scale);
+  const tempScore = Math.max(0.0, (sensorData.temperature_c - base.temp_c) / base.temp_scale);
+  const acousticScore = Math.max(0.0, (sensorData.acoustic_emission_db - base.acoustic_db) / base.acoustic_scale);
+  const oilScore = Math.max(0.0, (sensorData.oil_contamination_ppm - base.oil_ppm) / base.oil_scale);
+
+  const overPres = Math.max(0.0, (sensorData.bearing_pressure_bar - base.pres_bar) / base.pres_scale);
+  const underPres = base.min_safe_pres_bar > 0
+    ? Math.max(0.0, (base.min_safe_pres_bar - sensorData.bearing_pressure_bar) / base.min_safe_pres_bar)
+    : 0.0;
+  const presScore = Math.max(overPres, underPres * 1.5);
+
+  let degIdx = 0.35 * vibScore + 0.25 * tempScore + 0.15 * acousticScore + 0.15 * oilScore + 0.10 * presScore;
+  if (underPres >= 0.45) {
+    degIdx = Math.max(degIdx, 0.55 + 0.35 * underPres);
+  }
+
+  const failProb = Math.min(99.0, Math.max(1.0, Math.round(degIdx * 1000) / 10));
+  const rulHours = Math.max(12, Math.round(2600.0 * Math.exp(-0.045 * failProb)));
+  const p10Rul = Math.max(8, Math.round(rulHours * 0.82));
+  const p90Rul = Math.round(rulHours * 1.18);
+
+  let status = 'HEALTHY_NOMINAL';
+  let action = 'Nominal operating parameters. Maintain continuous sensor telemetry.';
+  if (failProb > 70.0) {
+    status = 'CRITICAL_ALERT';
+    action = 'Immediate technician dispatch required: imminent component failure.';
+  } else if (failProb > 25.0) {
+    status = 'DEGRADED_WARNING';
+    action = 'Plan maintenance inspection within next scheduled work shift.';
+  }
+
+  const features = [
+    ['vibration_rms_g', Number(vibScore.toFixed(4))],
+    ['temperature_c', Number(tempScore.toFixed(4))],
+    ['acoustic_emission_db', Number(acousticScore.toFixed(4))],
+    ['oil_contamination_ppm', Number(oilScore.toFixed(4))],
+    ['bearing_pressure_bar', Number(presScore.toFixed(4))]
+  ].sort((a, b) => b[1] - a[1]);
+
+  const anomalousFeature = features[0][1] >= 0.12 ? features[0][0] : 'none';
+  const contributingFactors = features
+    .filter(([, score]) => score >= 0.12)
+    .map(([feature, normalized_deviation]) => ({ feature, normalized_deviation }));
+
+  return {
+    estimated_rul_hours: rulHours,
+    p10_rul_hours: p10Rul,
+    p90_rul_hours: p90Rul,
+    failure_probability_pct: failProb,
+    maintenance_status: status,
+    primary_anomalous_feature: anomalousFeature,
+    contributing_factors: contributingFactors,
+    recommended_action: action,
+    degradation_index: Math.round(degIdx * 1000) / 1000,
+    asset_class_applied: assetClass,
+    pressure_starvation_detected: underPres > 0.2,
+    _source: 'fallback'
+  };
+}
+
+export async function checkApiHealth() {
+  try {
+    const res = await fetch(`${getApiBase()}/health`);
+    if (!res.ok) return { online: false };
+    const data = await res.json();
+    return { online: data?.status === 'healthy', ...data };
+  } catch {
+    return { online: false };
+  }
+}
+
 export async function fetchAssets() {
   try {
-    const res = await fetch(`${API_BASE}/api/v1/assets`);
+    const res = await fetch(`${getApiBase()}/api/v1/assets`);
     if (!res.ok) throw new Error('Network error');
     return await res.json();
-  } catch (e) {
+  } catch {
     return fallbackAssets;
   }
 }
 
 export async function fetchSummary() {
   try {
-    const res = await fetch(`${API_BASE}/api/v1/telemetry/summary`);
+    const res = await fetch(`${getApiBase()}/api/v1/telemetry/summary`);
     if (!res.ok) throw new Error('Network error');
     return await res.json();
-  } catch (e) {
+  } catch {
     return {
       total_monitored_assets: 5,
       critical_alerts_count: 2,
@@ -153,45 +255,41 @@ export async function fetchSummary() {
 
 export async function runPredictRul(sensorData) {
   try {
-    const res = await fetch(`${API_BASE}/api/v1/predict`, {
+    const res = await fetch(`${getApiBase()}/api/v1/predict`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(sensorData)
     });
     if (!res.ok) throw new Error('Prediction API error');
+    const data = await res.json();
+    return { ...data, _source: 'api' };
+  } catch {
+    return computeLocalRulPrediction(sensorData);
+  }
+}
+
+export async function fetchCmapssDataset(unitNumber = 1, limit = 15) {
+  try {
+    const params = new URLSearchParams({ limit: String(limit) });
+    if (unitNumber) params.set('unit_number', String(unitNumber));
+    const res = await fetch(`${getApiBase()}/api/v1/datasets/cmapss?${params.toString()}`);
+    if (!res.ok) throw new Error('Dataset API error');
     return await res.json();
-  } catch (e) {
-    // Local fallback calculation matching backend model
-    const vib_score = Math.max(0.0, (sensorData.vibration_rms_g - 1.0) / 3.0);
-    const temp_score = Math.max(0.0, (sensorData.temperature_c - 60.0) / 40.0);
-    const pres_score = Math.max(0.0, (sensorData.bearing_pressure_bar - 15.0) / 15.0);
-    const acoustic_score = Math.max(0.0, (sensorData.acoustic_emission_db - 45.0) / 35.0);
-    const oil_score = Math.max(0.0, (sensorData.oil_contamination_ppm - 10.0) / 50.0);
+  } catch {
+    return null;
+  }
+}
 
-    const deg_idx = 0.35 * vib_score + 0.25 * temp_score + 0.15 * acoustic_score + 0.15 * oil_score + 0.10 * pres_score;
-    const fail_prob = Math.min(99.0, Math.max(1.0, Math.round(deg_idx * 100 * 10) / 10));
-
-    let status = 'HEALTHY_NOMINAL';
-    let rul = Math.round(1200 + (100 - fail_prob) * 15);
-    let action = 'Nominal operating parameters. Maintain continuous sensor telemetry.';
-
-    if (fail_prob > 70) {
-      status = 'CRITICAL_ALERT';
-      rul = Math.max(12, Math.round((1.0 - fail_prob / 100) * 500));
-      action = 'Immediate technician dispatch required: imminent component failure.';
-    } else if (fail_prob > 25) {
-      status = 'DEGRADED_WARNING';
-      rul = Math.round((1.0 - fail_prob / 100) * 800);
-      action = 'Plan maintenance inspection within next scheduled work shift.';
-    }
-
-    return {
-      estimated_rul_hours: rul,
-      failure_probability_pct: fail_prob,
-      maintenance_status: status,
-      primary_anomalous_feature: vib_score > temp_score ? 'vibration_rms_g' : 'temperature_c',
-      recommended_action: action,
-      degradation_index: Math.round(deg_idx * 1000) / 1000
-    };
+export async function runFftAnalysis(payload) {
+  try {
+    const res = await fetch(`${getApiBase()}/api/v1/signals/fft`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    if (!res.ok) throw new Error('FFT API error');
+    return await res.json();
+  } catch {
+    return null;
   }
 }

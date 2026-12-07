@@ -13,7 +13,12 @@ import {
   Sparkles
 } from 'lucide-react';
 
-export default function AssetFleetDashboard({ assets, onSelectAssetForSim }) {
+export default function AssetFleetDashboard({
+  assets,
+  searchQuery = '',
+  onResetSearch,
+  onSelectAssetForSim
+}) {
   const getStatusBadge = (status) => {
     switch (status) {
       case 'CRITICAL_ALERT':
@@ -59,6 +64,22 @@ export default function AssetFleetDashboard({ assets, onSelectAssetForSim }) {
       </div>
 
       {/* Asset Cards Grid */}
+      {assets.length === 0 ? (
+        <div className="bg-slate-900 border border-slate-800 rounded-xl p-8 text-center space-y-3">
+          <p className="text-sm text-slate-300">
+            No monitored assets matched <span className="font-mono text-cyan-400">&ldquo;{searchQuery}&rdquo;</span>.
+          </p>
+          {onResetSearch && (
+            <button
+              type="button"
+              onClick={onResetSearch}
+              className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-cyan-400 border border-slate-700"
+            >
+              Reset Search Filter
+            </button>
+          )}
+        </div>
+      ) : (
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
         {assets.map((asset) => {
           const isCritical = asset.maintenance_status === 'CRITICAL_ALERT';
@@ -168,6 +189,7 @@ export default function AssetFleetDashboard({ assets, onSelectAssetForSim }) {
           );
         })}
       </div>
+      )}
     </div>
   );
 }

@@ -1,16 +1,22 @@
-import os
-import math
-from typing import List, Optional
-from fastapi import FastAPI, HTTPException
+"""FastAPI application for Predictive Maintenance AI & Asset Health Platform."""
+
+from __future__ import annotations
+
+import json
+from functools import lru_cache
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
-import pandas as pd
-import numpy as np
+from pydantic import BaseModel, Field
+
+from app.prognostics import analyze_fft_waveform, compute_rul_prediction
 
 app = FastAPI(
     title="Predictive Maintenance AI & Asset Health Platform",
     description="Industrial IoT Remaining Useful Life (RUL) & Degradation Forecasting Engine",
-    version="1.0.0"
+    version="1.1.0",
 )
 
 app.add_middleware(
@@ -21,8 +27,28 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+
+def _locate_data_file(filename: str) -> Path:
+    candidates = [
+        Path(__file__).resolve().parents[2] / "data" / filename,
+        Path(__file__).resolve().parents[1] / "data" / filename,
+        Path.cwd() / "data" / filename,
+    ]
+    for path in candidates:
+        if path.is_file():
+            return path
+    raise FileNotFoundError(f"Could not locate dataset file: {filename}")
+
+
+@lru_cache(maxsize=1)
+def load_cmapss_dataset() -> Dict[str, Any]:
+    data_path = _locate_data_file("nasa_turbofan_c_mapss.json")
+    with data_path.open("r", encoding="utf-8") as fh:
+        return json.load(fh)
+
+
 # Simulated in-memory asset database based on NASA C-MAPSS Kaggle Benchmark
-ASSET_DATABASE = [
+ASSET_DATABASE: List[Dict[str, Any]] = [
     {
         "asset_id": "ASSET-CNC-101",
         "asset_type": "5-Axis CNC Milling Spindle",
@@ -44,8 +70,8 @@ ASSET_DATABASE = [
             {"hour": -18, "vibration": 3.6, "temp": 81.5, "rul": 95},
             {"hour": -12, "vibration": 4.1, "temp": 84.8, "rul": 74},
             {"hour": -6, "vibration": 4.5, "temp": 87.2, "rul": 60},
-            {"hour": 0, "vibration": 4.82, "temp": 89.4, "rul": 48}
-        ]
+            {"hour": 0, "vibration": 4.82, "temp": 89.4, "rul": 48},
+        ],
     },
     {
         "asset_id": "ASSET-TURBINE-04",
@@ -68,8 +94,8 @@ ASSET_DATABASE = [
             {"hour": -18, "vibration": 2.0, "temp": 138.2, "rul": 360},
             {"hour": -12, "vibration": 2.05, "temp": 139.8, "rul": 340},
             {"hour": -6, "vibration": 2.10, "temp": 141.0, "rul": 325},
-            {"hour": 0, "vibration": 2.15, "temp": 142.1, "rul": 310}
-        ]
+            {"hour": 0, "vibration": 2.15, "temp": 142.1, "rul": 310},
+        ],
     },
     {
         "asset_id": "ASSET-PUMP-209",
@@ -92,8 +118,8 @@ ASSET_DATABASE = [
             {"hour": -18, "vibration": 1.19, "temp": 64.0, "rul": 1258},
             {"hour": -12, "vibration": 1.20, "temp": 64.1, "rul": 1252},
             {"hour": -6, "vibration": 1.20, "temp": 64.1, "rul": 1246},
-            {"hour": 0, "vibration": 1.20, "temp": 64.2, "rul": 1240}
-        ]
+            {"hour": 0, "vibration": 1.20, "temp": 64.2, "rul": 1240},
+        ],
     },
     {
         "asset_id": "ASSET-COMP-88",
@@ -114,15 +140,15 @@ ASSET_DATABASE = [
         "telemetry_history": [
             {"hour": -24, "vibration": 3.2, "temp": 99.0, "rul": 160},
             {"hour": -18, "vibration": 3.4, "temp": 102.5, "rul": 138},
-            {"hour": -12, "vibration": 3.65, "temp": 104.8, "rul": 118},
-            {"hour": -6, "vibration": 3.82, "temp": 106.9, "rul": 98},
-            {"hour": 0, "vibration": 3.95, "temp": 108.5, "rul": 84}
-        ]
+            {"hour": -12, "vibration": 3.6, "temp": 104.8, "rul": 115},
+            {"hour": -6, "vibration": 3.8, "temp": 106.5, "rul": 98},
+            {"hour": 0, "vibration": 3.95, "temp": 108.5, "rul": 84},
+        ],
     },
     {
         "asset_id": "ASSET-MOTOR-55",
         "asset_type": "Heavy Induction Drive Motor 250kW",
-        "location": "Conveyor Logistics Tunnel B",
+        "location": "Automated Rolling Mill B",
         "operational_hours": 3400,
         "cycles_completed": 950,
         "temperature_c": 58.0,
@@ -140,28 +166,40 @@ ASSET_DATABASE = [
             {"hour": -18, "vibration": 0.91, "temp": 57.8, "rul": 2418},
             {"hour": -12, "vibration": 0.92, "temp": 57.9, "rul": 2412},
             {"hour": -6, "vibration": 0.92, "temp": 58.0, "rul": 2406},
-            {"hour": 0, "vibration": 0.92, "temp": 58.0, "rul": 2400}
-        ]
-    }
+            {"hour": 0, "vibration": 0.92, "temp": 58.0, "rul": 2400},
+        ],
+    },
 ]
 
+
 class SensorInput(BaseModel):
-    temperature_c: float
-    vibration_rms_g: float
-    bearing_pressure_bar: float
-    acoustic_emission_db: float
-    oil_contamination_ppm: float
+    temperature_c: float = Field(..., ge=-50.0, le=1500.0)
+    vibration_rms_g: float = Field(..., ge=0.0, le=100.0)
+    bearing_pressure_bar: float = Field(..., ge=0.0, le=500.0)
+    acoustic_emission_db: float = Field(..., ge=0.0, le=200.0)
+    oil_contamination_ppm: float = Field(..., ge=0.0, le=10000.0)
+    asset_type: Optional[str] = None
+    asset_id: Optional[str] = None
+
+
+class FftInput(BaseModel):
+    signal: List[float] = Field(..., min_length=64, max_length=16384)
+    sample_rate_hz: float = Field(default=2048.0, gt=0.0, le=100000.0)
+    rpm: float = Field(default=1800.0, gt=0.0, le=60000.0)
+    amplitude_alarm_threshold: float = Field(default=2.5, gt=0.0, le=100.0)
+
 
 @app.get("/health")
-def health_check():
+def health_check() -> Dict[str, str]:
     return {
         "status": "healthy",
         "engine": "Predictive Maintenance AI & RUL Forecaster",
-        "model_version": "v2.4-c-mapss"
+        "model_version": "v2.5-c-mapss-calibrated",
     }
 
+
 @app.get("/api/v1/telemetry/summary")
-def get_summary():
+def get_summary() -> Dict[str, Any]:
     total = len(ASSET_DATABASE)
     critical = sum(1 for a in ASSET_DATABASE if a["maintenance_status"] == "CRITICAL_ALERT")
     warning = sum(1 for a in ASSET_DATABASE if a["maintenance_status"] == "DEGRADED_WARNING")
@@ -173,73 +211,94 @@ def get_summary():
         "critical_alerts_count": critical,
         "warning_degraded_count": warning,
         "healthy_nominal_count": nominal,
-        "fleet_average_rul_hours": avg_rul
+        "fleet_average_rul_hours": avg_rul,
     }
 
+
 @app.get("/api/v1/assets")
-def list_assets():
+def list_assets() -> List[Dict[str, Any]]:
     return ASSET_DATABASE
 
+
 @app.get("/api/v1/assets/{asset_id}")
-def get_asset(asset_id: str):
+def get_asset(asset_id: str) -> Dict[str, Any]:
     asset = next((a for a in ASSET_DATABASE if a["asset_id"].upper() == asset_id.upper()), None)
     if not asset:
         raise HTTPException(status_code=404, detail="Asset not found")
     return asset
 
+
 @app.post("/api/v1/predict")
-def predict_rul(data: SensorInput):
-    # Industrial Physics & ML Degradation Model Simulation
-    # Baseline nominal parameters: temp=60C, vib=1.0g, pres=15bar, acoustic=45dB, oil=10ppm
-    vib_score = max(0.0, (data.vibration_rms_g - 1.0) / 3.0)
-    temp_score = max(0.0, (data.temperature_c - 60.0) / 40.0)
-    pres_score = max(0.0, (data.bearing_pressure_bar - 15.0) / 15.0)
-    acoustic_score = max(0.0, (data.acoustic_emission_db - 45.0) / 35.0)
-    oil_score = max(0.0, (data.oil_contamination_ppm - 10.0) / 50.0)
-
-    # Weighted degradation index
-    degradation_idx = (
-        0.35 * vib_score + 
-        0.25 * temp_score + 
-        0.15 * acoustic_score + 
-        0.15 * oil_score + 
-        0.10 * pres_score
+def predict_rul(data: SensorInput) -> Dict[str, Any]:
+    return compute_rul_prediction(
+        temperature_c=data.temperature_c,
+        vibration_rms_g=data.vibration_rms_g,
+        bearing_pressure_bar=data.bearing_pressure_bar,
+        acoustic_emission_db=data.acoustic_emission_db,
+        oil_contamination_ppm=data.oil_contamination_ppm,
+        asset_type=data.asset_type,
+        asset_id=data.asset_id,
     )
-    
-    failure_probability = min(99.0, max(1.0, round(degradation_idx * 100, 1)))
 
-    if failure_probability > 70.0:
-        status = "CRITICAL_ALERT"
-        rul_hours = max(12, int((1.0 - (failure_probability / 100.0)) * 500))
-        rec_action = "Immediate technician dispatch required: imminent component failure."
-    elif failure_probability > 25.0:
-        status = "DEGRADED_WARNING"
-        rul_hours = int((1.0 - (failure_probability / 100.0)) * 800)
-        rec_action = "Plan maintenance inspection within next scheduled work shift."
+
+@app.get("/api/v1/datasets/cmapss")
+def get_cmapss_telemetry(
+    unit_number: Optional[int] = Query(default=None, ge=1),
+    limit: int = Query(default=50, ge=1, le=500),
+) -> Dict[str, Any]:
+    dataset = load_cmapss_dataset()
+    records = dataset.get("records", [])
+
+    unit_summaries: List[Dict[str, Any]] = []
+    by_unit: Dict[int, List[Dict[str, Any]]] = {}
+    for rec in records:
+        by_unit.setdefault(int(rec["unitNumber"]), []).append(rec)
+
+    for unit_id in sorted(by_unit):
+        unit_recs = by_unit[unit_id]
+        last = unit_recs[-1]
+        unit_summaries.append(
+            {
+                "unitNumber": unit_id,
+                "totalCycles": len(unit_recs),
+                "failureMode": last.get("failureMode"),
+                "finalDegradationIndexPct": last.get("degradationIndexPct"),
+                "finalHealthStatus": last.get("healthStatus"),
+            }
+        )
+
+    if unit_number is not None:
+        if unit_number not in by_unit:
+            raise HTTPException(status_code=404, detail=f"C-MAPSS unit {unit_number} not found")
+        filtered = by_unit[unit_number]
     else:
-        status = "HEALTHY_NOMINAL"
-        rul_hours = int(1200 + (100.0 - failure_probability) * 15)
-        rec_action = "Nominal operating parameters. Maintain continuous sensor telemetry."
-
-    # Identify primary anomalous feature
-    features = {
-        "vibration_rms_g": vib_score,
-        "temperature_c": temp_score,
-        "acoustic_emission_db": acoustic_score,
-        "oil_contamination_ppm": oil_score,
-        "bearing_pressure_bar": pres_score
-    }
-    anomalous_feature = max(features, key=features.get)
+        filtered = records
 
     return {
-        "estimated_rul_hours": rul_hours,
-        "failure_probability_pct": failure_probability,
-        "maintenance_status": status,
-        "primary_anomalous_feature": anomalous_feature,
-        "recommended_action": rec_action,
-        "degradation_index": round(degradation_idx, 3)
+        "dataset": dataset.get("dataset"),
+        "subdataset": dataset.get("subdataset"),
+        "totalEngines": dataset.get("totalEngines"),
+        "totalCyclesRecorded": dataset.get("totalCyclesRecorded"),
+        "units": unit_summaries,
+        "returnedRecords": min(limit, len(filtered)),
+        "records": filtered[-limit:],
     }
+
+
+@app.post("/api/v1/signals/fft")
+def analyze_vibration_fft(payload: FftInput) -> Dict[str, Any]:
+    try:
+        return analyze_fft_waveform(
+            signal=payload.signal,
+            sample_rate_hz=payload.sample_rate_hz,
+            rpm=payload.rpm,
+            amplitude_alarm_threshold=payload.amplitude_alarm_threshold,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run("main:app", host="0.0.0.0", port=8000, reload=True)
+
+    uvicorn.run("app.main:app", host="0.0.0.0", port=8000, reload=True)
