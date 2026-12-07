@@ -140,6 +140,56 @@ export function computeAmplitudeSpectrum(signal, sampleRateHz) {
   return { frequencies, amplitudes, resolutionHz };
 }
 
+/**
+ * Compute discrete Hilbert envelope spectrum (via analytic signal FFT) to detect
+ * high-frequency carrier-modulated bearing impact frequencies (BPFO/BPFI).
+ * @param {Array<number>} signal
+ * @param {number} sampleRateHz
+ * @param {number} [highPassHz=250]
+ */
+export function computeHilbertEnvelopeSpectrum(signal, sampleRateHz, highPassHz = 250) {
+  let N = 1;
+  while (N * 2 <= signal.length) N *= 2;
+  const slice = signal.slice(0, N);
+
+  // Zero-mean and optional FFT high-pass filter to isolate bearing carrier band
+  const mean = slice.reduce((a, b) => a + b, 0) / N;
+  const centered = slice.map((v) => v - mean);
+  const { real, imag } = cooleyTukeyFFT(centered);
+
+  const resHz = sampleRateHz / N;
+  const minBin = Math.min(Math.floor(N / 2) - 2, Math.max(1, Math.floor(highPassHz / resHz)));
+
+  // Build analytic signal spectrum H(k): keep only carrier bins [minBin .. N/2], scale positive bins by 2
+  const aReal = new Float64Array(N);
+  const aImag = new Float64Array(N);
+  for (let k = minBin; k < N / 2; k++) {
+    aReal[k] = real[k] * 2;
+    aImag[k] = imag[k] * 2;
+  }
+  if (N / 2 >= minBin) {
+    aReal[N / 2] = real[N / 2];
+    aImag[N / 2] = imag[N / 2];
+  }
+
+  // Inverse FFT via conjugate forward FFT
+  const conjImag = aImag.map((v) => -v);
+  const invInput = { real: aReal, imag: conjImag };
+  // Standard IFFT using real/imag butterfly via forward FFT on real & imag parts
+  const { real: r1, imag: i1 } = cooleyTukeyFFT(invInput.real);
+  const { real: r2, imag: i2 } = cooleyTukeyFFT(invInput.imag);
+  const env = new Float64Array(N);
+  for (let n = 0; n < N; n++) {
+    const outR = (r1[n] - i2[n]) / N;
+    const outI = -(i1[n] + r2[n]) / N;
+    env[n] = Math.sqrt(outR * outR + outI * outI);
+  }
+  const envMean = env.reduce((a, b) => a + b, 0) / N;
+  for (let n = 0; n < N; n++) env[n] -= envMean;
+
+  return computeAmplitudeSpectrum(Array.from(env), sampleRateHz);
+}
+
 export class VibrationSpectralAnalyzer {
   /**
    * @param {Object} [options]
@@ -204,8 +254,13 @@ export class VibrationSpectralAnalyzer {
       timeSeriesSignal,
       this.sampleRateHz
     );
+    const envelopeSpectrum = computeHilbertEnvelopeSpectrum(
+      timeSeriesSignal,
+      this.sampleRateHz
+    );
 
     const faultFreqs = this.getBearingFaultFrequencies(rpm);
+    const shaftHz = rpm / 60;
     const detectedAnomalies = [];
     let overallRms = 0;
 
@@ -216,29 +271,42 @@ export class VibrationSpectralAnalyzer {
     }
     overallRms = Number(Math.sqrt(sumSq / 2).toFixed(3));
 
-    // Peak detection with local maxima
-    const peaks = [];
-    const minProminence = amplitudeAlarmThreshold * 0.25;
-
-    for (let i = 1; i < amplitudes.length - 1; i++) {
-      if (
-        amplitudes[i] > amplitudes[i - 1] &&
-        amplitudes[i] > amplitudes[i + 1] &&
-        amplitudes[i] >= minProminence
-      ) {
-        peaks.push({
-          frequencyHz: frequencies[i],
-          amplitude: amplitudes[i]
-        });
+    // Peak detection with local maxima + shaft order tracking
+    const collectPeaks = (freqs, amps, minProm) => {
+      const out = [];
+      for (let i = 1; i < amps.length - 1; i++) {
+        if (amps[i] > amps[i - 1] && amps[i] > amps[i + 1] && amps[i] >= minProm) {
+          out.push({
+            frequencyHz: freqs[i],
+            order: Number((freqs[i] / shaftHz).toFixed(2)),
+            amplitude: amps[i]
+          });
+        }
       }
-    }
-    peaks.sort((a, b) => b.amplitude - a.amplitude);
+      out.sort((a, b) => b.amplitude - a.amplitude);
+      return out;
+    };
 
-    // Correlate prominent peaks with characteristic defect frequencies
+    const peaks = collectPeaks(frequencies, amplitudes, amplitudeAlarmThreshold * 0.25);
+    const envelopePeaks = collectPeaks(
+      envelopeSpectrum.frequencies,
+      envelopeSpectrum.amplitudes,
+      amplitudeAlarmThreshold * 0.15
+    );
+
+    // Correlate prominent peaks (direct FFT or Hilbert envelope) with characteristic defect frequencies
     const freqTolerance = Math.max(resolutionHz * 1.5, 2.5); // +/- Hz tolerance
 
     const checkDefect = (defectType, targetFreq, label) => {
-      const matchedPeak = peaks.find((p) => Math.abs(p.frequencyHz - targetFreq) <= freqTolerance);
+      const directPeak = peaks.find((p) => Math.abs(p.frequencyHz - targetFreq) <= freqTolerance);
+      const envPeak = envelopePeaks.find((p) => Math.abs(p.frequencyHz - targetFreq) <= freqTolerance);
+      let matchedPeak = directPeak;
+      let detectionMethod = 'direct_fft';
+      if (envPeak && (!matchedPeak || envPeak.amplitude > matchedPeak.amplitude)) {
+        matchedPeak = envPeak;
+        detectionMethod = 'hilbert_envelope';
+      }
+
       if (matchedPeak && matchedPeak.amplitude >= amplitudeAlarmThreshold * 0.6) {
         const severity =
           matchedPeak.amplitude >= amplitudeAlarmThreshold * 1.5
@@ -252,7 +320,9 @@ export class VibrationSpectralAnalyzer {
           label,
           targetFrequencyHz: targetFreq,
           observedFrequencyHz: matchedPeak.frequencyHz,
+          shaftOrder: matchedPeak.order,
           amplitude: matchedPeak.amplitude,
+          detectionMethod,
           severity
         });
       }
@@ -279,8 +349,10 @@ export class VibrationSpectralAnalyzer {
       severity,
       overallRmsMmSec: overallRms,
       operatingRpm: rpm,
+      shaftFrequencyHz: Number(shaftHz.toFixed(2)),
       faultFrequencies: faultFreqs,
       prominentPeaks: peaks.slice(0, 5),
+      envelopePeaks: envelopePeaks.slice(0, 5),
       anomalies: detectedAnomalies,
       spectralResolutionHz: resolutionHz,
       recommendedAction:
@@ -303,6 +375,7 @@ if (typeof module !== 'undefined' && module.exports) {
     applyHanningWindow,
     cooleyTukeyFFT,
     computeAmplitudeSpectrum,
+    computeHilbertEnvelopeSpectrum,
     VibrationSpectralAnalyzer
   };
 }

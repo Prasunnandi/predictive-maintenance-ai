@@ -1,20 +1,13 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   Activity,
   AlertTriangle,
   Play,
   Pause,
-  RotateCcw,
-  Sliders,
-  ShieldAlert,
   CheckCircle2,
-  Thermometer,
-  Zap,
-  Gauge,
-  Flame,
-  Layers,
-  Sparkles
+  Flame
 } from 'lucide-react';
+import { getApiBase } from '../services/api';
 
 const SENSOR_CHANNELS = {
   vibration: {
@@ -68,12 +61,14 @@ function buildInitialSeries(channelKey) {
 }
 
 export default function SensorTelemetryChart({
-  assetId = 'TURBOFAN-CFM56-08',
+  assetId = 'ASSET-CNC-101',
   defaultSensor = 'vibration',
+  apiOnline = false,
 }) {
   const [activeChannel, setActiveChannel] = useState(defaultSensor);
   const [isPlaying, setIsPlaying] = useState(true);
   const [anomalyMode, setAnomalyMode] = useState(false);
+  const [sseActive, setSseActive] = useState(false);
 
   // Time series buffer of last 30 data points
   const [dataPoints, setDataPoints] = useState(() => buildInitialSeries(defaultSensor));
@@ -85,9 +80,45 @@ export default function SensorTelemetryChart({
     setDataPoints(buildInitialSeries(activeChannel));
   }, [activeChannel]);
 
-  // Live streaming interval
+  // Live SSE backend stream when FastAPI is connected and not injecting synthetic fault
   useEffect(() => {
-    if (!isPlaying) return;
+    if (!isPlaying || !apiOnline || anomalyMode || typeof EventSource === 'undefined') {
+      setSseActive(false);
+      return;
+    }
+
+    const url = `${getApiBase()}/api/v1/telemetry/stream/${encodeURIComponent(assetId)}?interval_ms=900`;
+    const es = new EventSource(url);
+    es.onopen = () => setSseActive(true);
+    es.onmessage = (evt) => {
+      try {
+        const msg = JSON.parse(evt.data);
+        const raw =
+          activeChannel === 'vibration'
+            ? msg.vibration_rms_g
+            : activeChannel === 'temperature'
+              ? msg.temperature_c
+              : msg.acoustic_emission_db;
+        if (typeof raw === 'number' && !Number.isNaN(raw)) {
+          setDataPoints((prev) => [...prev.slice(1), { time: 0, val: Number(raw.toFixed(2)) }]);
+        }
+      } catch {
+        // Ignore malformed SSE tick
+      }
+    };
+    es.onerror = () => {
+      setSseActive(false);
+      es.close();
+    };
+    return () => {
+      setSseActive(false);
+      es.close();
+    };
+  }, [isPlaying, apiOnline, anomalyMode, assetId, activeChannel]);
+
+  // Fallback local stream when offline or injecting synthetic fault spikes
+  useEffect(() => {
+    if (!isPlaying || sseActive) return;
 
     const interval = setInterval(() => {
       setDataPoints((prev) => {
@@ -95,13 +126,11 @@ export default function SensorTelemetryChart({
         let nextVal;
 
         if (anomalyMode) {
-          // Surge above critical threshold
           nextVal = Math.min(
             sensorConfig.maxScale,
             lastVal + 0.35 + Math.random() * 0.4
           );
         } else {
-          // Normal stochastic drift within safe envelope
           const target = (sensorConfig.normalMin + sensorConfig.normalMax) / 2;
           const noise = (Math.random() - 0.5) * 0.5;
           nextVal = Math.max(
@@ -116,7 +145,7 @@ export default function SensorTelemetryChart({
     }, 600);
 
     return () => clearInterval(interval);
-  }, [isPlaying, anomalyMode, activeChannel, sensorConfig]);
+  }, [isPlaying, sseActive, anomalyMode, activeChannel, sensorConfig]);
 
   const currentVal = dataPoints[dataPoints.length - 1]?.val || 0;
   const isCritical = currentVal >= sensorConfig.criticalThreshold;
@@ -373,8 +402,10 @@ export default function SensorTelemetryChart({
         </svg>
 
         <div className="flex items-center justify-between text-[11px] text-slate-500 pt-2 border-t border-slate-800/80">
-          <span>T - 30 seconds</span>
-          <span>Sliding Telemetry Stream (600ms polling)</span>
+          <span>T - 30 samples</span>
+          <span className="font-mono">
+            {sseActive ? 'Backend SSE Stream (/api/v1/telemetry/stream)' : 'Local Simulation Stream'}
+          </span>
           <span className="font-bold text-white">Current (T = 0s)</span>
         </div>
       </div>

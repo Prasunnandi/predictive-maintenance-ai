@@ -6,6 +6,7 @@ COPY backend/requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY backend/app ./app
+COPY backend/mcp_server.py ./mcp_server.py
 COPY data ./data
 
 EXPOSE 8000

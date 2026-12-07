@@ -35,6 +35,13 @@ export default function AssetFleetDashboard({
             DEGRADED WARNING
           </span>
         );
+      case 'SENSOR_FAULT_SUSPECTED':
+        return (
+          <span className="inline-flex items-center px-2 py-0.5 rounded text-[11px] font-bold font-mono bg-purple-500/20 text-purple-300 border border-purple-500/30">
+            <AlertTriangle className="w-3 h-3 mr-1 text-purple-400" />
+            SENSOR FAULT
+          </span>
+        );
       default:
         return (
           <span className="inline-flex items-center px-2 py-0.5 rounded text-[11px] font-bold font-mono bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">

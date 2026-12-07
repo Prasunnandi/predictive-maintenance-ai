@@ -46,4 +46,16 @@ test('computeLocalRulPrediction calibrates turbine warning, oil starvation, and 
   assert.equal(starvationPred.pressure_starvation_detected, true);
   assert.equal(starvationPred.primary_anomalous_feature, 'bearing_pressure_bar');
   assert.ok(starvationPred.failure_probability_pct > 50);
+
+  const wireFault = computeLocalRulPrediction({
+    asset_type: 'cnc_spindle',
+    temperature_c: 60.0,
+    vibration_rms_g: 5.5,
+    bearing_pressure_bar: 15.0,
+    acoustic_emission_db: 45.0,
+    oil_contamination_ppm: 10
+  });
+  assert.equal(wireFault.sensor_fault_suspected, true);
+  assert.equal(wireFault.maintenance_status, 'SENSOR_FAULT_SUSPECTED');
+  assert.equal(wireFault.requires_human_review, true);
 });

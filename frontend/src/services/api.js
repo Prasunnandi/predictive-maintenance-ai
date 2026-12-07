@@ -1,6 +1,6 @@
 // Predictive Maintenance API Service
 
-const getApiBase = () => {
+export const getApiBase = () => {
   if (typeof import.meta !== 'undefined' && import.meta.env && import.meta.env.VITE_API_BASE_URL) {
     return import.meta.env.VITE_API_BASE_URL;
   }
@@ -177,9 +177,23 @@ export function computeLocalRulPrediction(sensorData) {
   const p10Rul = Math.max(8, Math.round(rulHours * 0.82));
   const p90Rul = Math.round(rulHours * 1.18);
 
+  const sensorFaultReasons = [];
+  if (
+    sensorData.vibration_rms_g >= 3.5 &&
+    Math.abs(sensorData.temperature_c - base.temp_c) <= 4.0 &&
+    Math.abs(sensorData.acoustic_emission_db - base.acoustic_db) <= 4.0 &&
+    Math.abs(sensorData.oil_contamination_ppm - base.oil_ppm) <= 4.0
+  ) {
+    sensorFaultReasons.push('Isolated high vibration spike without corroborating acoustic emission, thermal rise, or oil debris');
+  }
+  const sensorFaultSuspected = sensorFaultReasons.length > 0;
+
   let status = 'HEALTHY_NOMINAL';
   let action = 'Nominal operating parameters. Maintain continuous sensor telemetry.';
-  if (failProb > 70.0) {
+  if (sensorFaultSuspected) {
+    status = 'SENSOR_FAULT_SUSPECTED';
+    action = 'Hold mechanical shutdown: verify sensor wiring/calibration before dispatching teardown crew.';
+  } else if (failProb > 70.0) {
     status = 'CRITICAL_ALERT';
     action = 'Immediate technician dispatch required: imminent component failure.';
   } else if (failProb > 25.0) {
@@ -200,6 +214,12 @@ export function computeLocalRulPrediction(sensorData) {
     .filter(([, score]) => score >= 0.12)
     .map(([feature, normalized_deviation]) => ({ feature, normalized_deviation }));
 
+  const reviewReasons = [...sensorFaultReasons];
+  if (underPres > 0.2) reviewReasons.push('Bearing lubrication pressure below safe minimum envelope');
+  if (Math.abs(failProb - 25.0) <= 3.0 || Math.abs(failProb - 70.0) <= 3.0) {
+    reviewReasons.push('Failure probability sits within +-3% of decision threshold boundary');
+  }
+
   return {
     estimated_rul_hours: rulHours,
     p10_rul_hours: p10Rul,
@@ -212,8 +232,18 @@ export function computeLocalRulPrediction(sensorData) {
     degradation_index: Math.round(degIdx * 1000) / 1000,
     asset_class_applied: assetClass,
     pressure_starvation_detected: underPres > 0.2,
+    sensor_fault_suspected: sensorFaultSuspected,
+    sensor_fault_reasons: sensorFaultReasons,
+    requires_human_review: reviewReasons.length > 0,
+    review_reasons: reviewReasons,
     _source: 'fallback'
   };
+}
+
+function authHeaders(role = 'operator', token = null) {
+  const headers = { 'Content-Type': 'application/json', 'X-Actor-Role': role };
+  if (token) headers.Authorization = `Bearer ${token}`;
+  return headers;
 }
 
 export async function checkApiHealth() {
@@ -224,6 +254,20 @@ export async function checkApiHealth() {
     return { online: data?.status === 'healthy', ...data };
   } catch {
     return { online: false };
+  }
+}
+
+export async function issueAuthToken(actorId, role) {
+  try {
+    const res = await fetch(`${getApiBase()}/api/v1/auth/token`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ actor_id: actorId, role })
+    });
+    if (!res.ok) return null;
+    return await res.json();
+  } catch {
+    return null;
   }
 }
 
@@ -268,12 +312,46 @@ export async function runPredictRul(sensorData) {
   }
 }
 
+export async function optimizeMaintenance(payload) {
+  try {
+    const res = await fetch(`${getApiBase()}/api/v1/optimize/maintenance`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload)
+    });
+    if (!res.ok) throw new Error('Optimize error');
+    return await res.json();
+  } catch {
+    return null;
+  }
+}
+
 export async function fetchCmapssDataset(unitNumber = 1, limit = 15) {
   try {
     const params = new URLSearchParams({ limit: String(limit) });
     if (unitNumber) params.set('unit_number', String(unitNumber));
     const res = await fetch(`${getApiBase()}/api/v1/datasets/cmapss?${params.toString()}`);
     if (!res.ok) throw new Error('Dataset API error');
+    return await res.json();
+  } catch {
+    return null;
+  }
+}
+
+export async function fetchModelMetrics() {
+  try {
+    const res = await fetch(`${getApiBase()}/api/v1/model/metrics`);
+    if (!res.ok) return null;
+    return await res.json();
+  } catch {
+    return null;
+  }
+}
+
+export async function fetchSurvivalAnalytics() {
+  try {
+    const res = await fetch(`${getApiBase()}/api/v1/analytics/survival`);
+    if (!res.ok) return null;
     return await res.json();
   } catch {
     return null;
@@ -288,6 +366,77 @@ export async function runFftAnalysis(payload) {
       body: JSON.stringify(payload)
     });
     if (!res.ok) throw new Error('FFT API error');
+    return await res.json();
+  } catch {
+    return null;
+  }
+}
+
+export async function fetchWorkOrders() {
+  try {
+    const res = await fetch(`${getApiBase()}/api/v1/workorders`);
+    if (!res.ok) return null;
+    return await res.json();
+  } catch {
+    return null;
+  }
+}
+
+export async function createWorkOrder(payload, role = 'operator', token = null) {
+  const res = await fetch(`${getApiBase()}/api/v1/workorders`, {
+    method: 'POST',
+    headers: authHeaders(role, token),
+    body: JSON.stringify(payload)
+  });
+  const body = await res.json();
+  if (!res.ok) throw new Error(body?.detail || 'Failed to create work order');
+  return body;
+}
+
+export async function approveWorkOrder(wonum, role = 'reliability_engineer', token = null) {
+  const res = await fetch(`${getApiBase()}/api/v1/workorders/${encodeURIComponent(wonum)}/approve`, {
+    method: 'POST',
+    headers: authHeaders(role, token)
+  });
+  const body = await res.json();
+  if (!res.ok) throw new Error(body?.detail || 'Approval blocked');
+  return body;
+}
+
+export async function closeWorkOrder(wonum, payload, role = 'reliability_engineer', token = null) {
+  const res = await fetch(`${getApiBase()}/api/v1/workorders/${encodeURIComponent(wonum)}/close`, {
+    method: 'POST',
+    headers: authHeaders(role, token),
+    body: JSON.stringify(payload)
+  });
+  const body = await res.json();
+  if (!res.ok) throw new Error(body?.detail || 'Closeout failed');
+  return body;
+}
+
+export async function ingestMqttFrame(topic, payload, role = 'operator', token = null) {
+  const res = await fetch(`${getApiBase()}/api/v1/telemetry/mqtt`, {
+    method: 'POST',
+    headers: authHeaders(role, token),
+    body: JSON.stringify({ topic, payload })
+  });
+  return await res.json();
+}
+
+export async function fetchDlq() {
+  try {
+    const res = await fetch(`${getApiBase()}/api/v1/telemetry/dlq`);
+    if (!res.ok) return [];
+    return await res.json();
+  } catch {
+    return [];
+  }
+}
+
+export async function fetchObservabilitySummary() {
+  try {
+    const res = await fetch(`${getApiBase()}/api/v1/observability/summary`);
+    if (!res.ok) return null;
     return await res.json();
   } catch {
     return null;

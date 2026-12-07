@@ -62,9 +62,31 @@ test('FFT analyzer detects BPFO bearing outer race fault at 1800 RPM', () => {
   const report = analyzer.analyzeWaveform(signal, rpm, 2.5);
   assert.equal(report.severity, VIBRATION_SEVERITY.CRITICAL);
   assert.ok(report.anomalies.some((a) => a.type === BEARING_DEFECT_TYPES.BPFO));
+  assert.ok(report.shaftFrequencyHz === 30);
+  assert.ok(Array.isArray(report.envelopePeaks));
 
   const spectrum = computeAmplitudeSpectrum(signal, sampleRateHz);
   assert.equal(spectrum.frequencies.length, N / 2);
+});
+
+test('FFT analyzer detects carrier-modulated BPFO via Hilbert envelope spectrum', () => {
+  const sampleRateHz = 2048;
+  const N = 1024;
+  const rpm = 1800;
+  const bpfoHz = 107.36;
+  const carrierHz = 520;
+  const analyzer = new VibrationSpectralAnalyzer({ sampleRateHz, nominalRpm: rpm });
+
+  const modulatedSignal = Array.from({ length: N }, (_, i) => {
+    const t = i / sampleRateHz;
+    return 3.5 * (1 + 0.9 * Math.cos(2 * Math.PI * bpfoHz * t)) * Math.sin(2 * Math.PI * carrierHz * t);
+  });
+
+  const report = analyzer.analyzeWaveform(modulatedSignal, rpm, 2.0);
+  const bpfo = report.anomalies.find((a) => a.type === BEARING_DEFECT_TYPES.BPFO);
+  assert.ok(bpfo);
+  assert.equal(bpfo.detectionMethod, 'hilbert_envelope');
+  assert.ok(bpfo.shaftOrder > 3.4 && bpfo.shaftOrder < 3.7);
 });
 
 test('FFT analyzer enforces power-of-2 and minimum sample counts', () => {

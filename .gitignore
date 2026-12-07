@@ -5,3 +5,6 @@ __pycache__/
 .env
 *.log
 .DS_Store
+data/predix.db*
+*.db-wal
+*.db-shm

@@ -1,16 +1,25 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import Sidebar from './components/Sidebar';
 import Navbar from './components/Navbar';
 import AssetFleetDashboard from './pages/AssetFleetDashboard';
 import RulForecasterSimulator from './pages/RulForecasterSimulator';
 import TelemetryAnalytics from './pages/TelemetryAnalytics';
-import { fetchAssets, fetchSummary, checkApiHealth, fallbackAssets } from './services/api';
+import WorkOrdersOps from './pages/WorkOrdersOps';
+import {
+  fetchAssets,
+  fetchSummary,
+  checkApiHealth,
+  issueAuthToken,
+  fallbackAssets
+} from './services/api';
 
 export default function App() {
   const [activeTab, setActiveTab] = useState('fleet');
   const [assets, setAssets] = useState(fallbackAssets);
   const [searchQuery, setSearchQuery] = useState('');
   const [apiOnline, setApiOnline] = useState(false);
+  const [actorRole, setActorRole] = useState('reliability_engineer');
+  const [authToken, setAuthToken] = useState(null);
   const [summary, setSummary] = useState({
     total_monitored_assets: 5,
     critical_alerts_count: 2,
@@ -20,19 +29,30 @@ export default function App() {
   });
   const [selectedAssetForSim, setSelectedAssetForSim] = useState(fallbackAssets[0]);
 
-  useEffect(() => {
-    async function load() {
-      const [health, a, s] = await Promise.all([
-        checkApiHealth(),
-        fetchAssets(),
-        fetchSummary()
-      ]);
-      setApiOnline(Boolean(health?.online));
-      if (a && a.length) setAssets(a);
-      if (s) setSummary(s);
-    }
-    load();
+  const refreshData = useCallback(async () => {
+    const [health, a, s] = await Promise.all([
+      checkApiHealth(),
+      fetchAssets(),
+      fetchSummary()
+    ]);
+    setApiOnline(Boolean(health?.online));
+    if (a && a.length) setAssets(a);
+    if (s) setSummary(s);
   }, []);
+
+  useEffect(() => {
+    refreshData();
+  }, [refreshData]);
+
+  useEffect(() => {
+    if (!apiOnline) {
+      setAuthToken(null);
+      return;
+    }
+    issueAuthToken(`ui-${actorRole}`, actorRole).then((res) => {
+      if (res?.access_token) setAuthToken(res.access_token);
+    });
+  }, [actorRole, apiOnline]);
 
   const filteredAssets = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -57,7 +77,12 @@ export default function App() {
 
   return (
     <div className="flex min-h-screen bg-slate-950 text-slate-100">
-      <Sidebar activeTab={activeTab} setActiveTab={setActiveTab} />
+      <Sidebar
+        activeTab={activeTab}
+        setActiveTab={setActiveTab}
+        assetCount={assets.length}
+        wapprCount={summary?.workorder_kpis?.wappr_pending_review || 0}
+      />
 
       <div className="flex-1 flex flex-col min-w-0">
         <Navbar
@@ -66,6 +91,8 @@ export default function App() {
           onSearchChange={setSearchQuery}
           assets={assets}
           apiOnline={apiOnline}
+          actorRole={actorRole}
+          onRoleChange={setActorRole}
           onSelectAlertAsset={handleSelectAssetForSim}
         />
 
@@ -82,12 +109,28 @@ export default function App() {
             {activeTab === 'forecaster' && (
               <RulForecasterSimulator
                 initialAsset={selectedAssetForSim}
+                assets={assets}
+                actorRole={actorRole}
+                authToken={authToken}
+                onWorkOrderCreated={() => {
+                  refreshData();
+                  setActiveTab('ops');
+                }}
               />
             )}
             {activeTab === 'analytics' && (
               <TelemetryAnalytics
                 assets={filteredAssets}
                 selectedAsset={selectedAssetForSim}
+                apiOnline={apiOnline}
+              />
+            )}
+            {activeTab === 'ops' && (
+              <WorkOrdersOps
+                assets={assets}
+                actorRole={actorRole}
+                authToken={authToken}
+                onRefreshFleet={refreshData}
               />
             )}
           </div>
